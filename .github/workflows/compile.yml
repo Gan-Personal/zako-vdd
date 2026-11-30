@@ -155,13 +155,13 @@ jobs:
             # Prefix with 100 to ensure CI builds always outrank local builds
             # v0.13 -> 100.0.13.0, v1.2.3 -> 100.1.2.3
             $parts = $ver.Split('.')
-            $parts = @('100') + $parts
+            $parts = @('15') + $parts
             while ($parts.Count -lt 4) { $parts += '0' }
             $version = ($parts[0..3] -join '.')
           } else {
             # Non-tag build: use 99.MM.DD.HHMM to ensure high version
-            $now = Get-Date -Format "MM.dd.HHmm"
-            $version = "99.$now"
+            $now = Get-Date -Format "MMdd.HHmm"
+            $version = "15.1.$now"
           }
 
           $date = Get-Date -Format "MM/dd/yyyy"
