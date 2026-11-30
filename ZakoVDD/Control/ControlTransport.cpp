@@ -18,6 +18,47 @@ struct TargetProcessOpenContext
 	DWORD error = 0;
 };
 
+struct VddCommandWorkItemContext
+{
+	WDFREQUEST Request;
+	wchar_t Buffer[2048];
+};
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(VddCommandWorkItemContext, GetVddCommandWorkItemContext)
+
+static VOID VddCommandWorkItemCallback(_In_ WDFWORKITEM WorkItem)
+{
+	auto* ctx = GetVddCommandWorkItemContext(WorkItem);
+	WDFREQUEST request = ctx ? ctx->Request : nullptr;
+
+	if (ctx)
+	{
+		try
+		{
+			wstring bufferwstr(ctx->Buffer);
+			string bufferstr = WStringToString(bufferwstr);
+			VDD_LOG_VERBOSE(("[IOCTL worker] " + bufferstr).c_str());
+
+			DispatchVddCommandBuffer(ctx->Buffer);
+		}
+		catch (const std::exception &e)
+		{
+			VDD_LOG_ERROR_STREAM("Exception during asynchronous IOCTL command dispatch: " << e.what());
+		}
+		catch (...)
+		{
+			VDD_LOG_ERROR("Unknown exception during asynchronous IOCTL command dispatch");
+		}
+	}
+
+	if (request)
+	{
+		WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, 0);
+	}
+
+	WdfObjectDelete(WorkItem);
+}
+
 static void OpenTargetProcessAsRequestor(WDFREQUEST Request, PVOID Context)
 {
 	UNREFERENCED_PARAMETER(Request);
@@ -228,24 +269,32 @@ VOID VirtualDisplayDriverIoDeviceControl(
 		RtlCopyMemory(buffer, pInBuffer, copyLen);
 		buffer[copyLen / sizeof(wchar_t)] = L'\0';
 
-		try
-		{
-			wstring bufferwstr(buffer);
-			string bufferstr = WStringToString(bufferwstr);
-			VDD_LOG_VERBOSE(("[IOCTL] " + bufferstr).c_str());
+		// Dispatch asynchronously via a WDF work item outside the
+		// EvtIddCxDeviceIoControl callback stack. On Windows 10 (IddCx 1.5.1),
+		// calling IddCxMonitorCreate / IddCxMonitorDeparture synchronously
+		// inside EvtIddCxDeviceIoControl fails with STATUS_OPERATION_IN_PROGRESS
+		// (0xC0000476).
+		WDF_OBJECT_ATTRIBUTES workItemAttrs;
+		WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&workItemAttrs, VddCommandWorkItemContext);
+		workItemAttrs.ParentObject = Device;
 
-			DispatchVddCommandBuffer(buffer);
-		}
-		catch (const std::exception &e)
+		WDF_WORKITEM_CONFIG workItemConfig;
+		WDF_WORKITEM_CONFIG_INIT(&workItemConfig, VddCommandWorkItemCallback);
+
+		WDFWORKITEM workItem = nullptr;
+		status = WdfWorkItemCreate(&workItemConfig, &workItemAttrs, &workItem);
+		if (!NT_SUCCESS(status))
 		{
-			VDD_LOG_ERROR_STREAM("Exception during IOCTL command dispatch: " << e.what());
-		}
-		catch (...)
-		{
-			VDD_LOG_ERROR("Unknown exception during IOCTL command dispatch");
+			VDD_LOG_ERROR_STREAM("[IOCTL] WdfWorkItemCreate failed: 0x" << std::hex << status);
+			WdfRequestComplete(Request, status);
+			return;
 		}
 
-		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+		auto* workItemCtx = GetVddCommandWorkItemContext(workItem);
+		workItemCtx->Request = Request;
+		RtlCopyMemory(workItemCtx->Buffer, buffer, sizeof(workItemCtx->Buffer));
+
+		WdfWorkItemEnqueue(workItem);
 		return;
 	}
 
