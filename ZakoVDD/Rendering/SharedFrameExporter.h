@@ -30,6 +30,7 @@ public:
 	void UpdateHdrLuminanceMetadata(float maxNits, float minNits, float maxFALL);
 	void PublishModeMetadata(UINT width, UINT height, bool hasExpectedHdrState, bool expectedIsHdr);
 	void ClearExpectedMode();
+	void RefreshMetadataHeartbeat(bool signalEvent = false);
 	NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
 	                          HANDLE targetProcess,
 	                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
@@ -39,6 +40,8 @@ private:
 	bool EnsureEventAndMetadata(const D3D11_TEXTURE2D_DESC& srcDesc, bool isHdr);
 	bool IsReadyForExpectedMode() const;
 	static bool IsHdrSurfaceColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace);
+	static UINT64 SanitizePresentQpc(UINT64 presentDisplayQpc, UINT64 publishQpc, UINT64 qpcFrequency);
+	void RefreshMetadataHeartbeatLocked(bool signalEvent);
 	void BeginMetadataWrite();
 	void EndMetadataWrite();
 	void BumpChannelGeneration();

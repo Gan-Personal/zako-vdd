@@ -25,6 +25,7 @@ using IDDCX_MONITOR = void*;
 using NTSTATUS = LONG;
 constexpr LONG STATUS_SUCCESS = 0;
 constexpr LONG STATUS_UNSUCCESSFUL = static_cast<LONG>(0xc0000001u);
+constexpr LONG STATUS_NOT_SUPPORTED = static_cast<LONG>(0xc00000bbu);
 #ifndef NT_SUCCESS
 #define NT_SUCCESS(s) ((s) >= 0)
 #endif
@@ -40,16 +41,24 @@ constexpr LONG STATUS_UNSUCCESSFUL = static_cast<LONG>(0xc0000001u);
 mutex g_DataMutex, g_Mutex;
 Modes monitorModes;
 static bool apiAvailable = true;
+static bool api1Available = true;
 static map<unsigned, LONG> updateStatus;
 static set<unsigned> failCreate, failDestroy;
-static vector<unsigned> updateCalls, createCalls;
+static vector<unsigned> updateCalls, update1Calls, createCalls;
 static map<unsigned, Modes> submittedModes;
 static uintptr_t nextHandle = 100;
 static map<IDDCX_MONITOR, unsigned> handleIndex;
 static set<unsigned> failArrival;
 static set<unsigned> throwOnCreate;
 #define Sleep(ms) ((void)(ms))
-#define IDD_IS_FUNCTION_AVAILABLE(name) apiAvailable
+static bool IsIddFunctionAvailable(const char* name) {
+    if (strcmp(name, "IddCxMonitorUpdateModes2") == 0) return apiAvailable;
+    if (strcmp(name, "IddCxMonitorUpdateModes") == 0) return api1Available;
+    return false;
+}
+#define IDD_IS_FUNCTION_AVAILABLE(name) IsIddFunctionAvailable(#name)
+struct IDDCX_TARGET_MODE { Mode payload; };
+struct IDARG_IN_UPDATEMODES { int Reason; UINT TargetModeCount; const IDDCX_TARGET_MODE* pTargetModes; };
 struct IDDCX_TARGET_MODE2 { Mode payload; };
 struct IDARG_IN_UPDATEMODES2 { int Reason; UINT TargetModeCount; const IDDCX_TARGET_MODE2* pTargetModes; };
 constexpr int IDDCX_UPDATE_REASON_OTHER = 1;
@@ -95,6 +104,15 @@ static LONG IddCxMonitorDeparture(IDDCX_MONITOR handle) {
     return failDestroy.count(index)?STATUS_UNSUCCESSFUL:STATUS_SUCCESS;
 }
 static void WdfObjectDelete(IDDCX_MONITOR) {}
+static LONG IddCxMonitorUpdateModes(IDDCX_MONITOR monitor, const IDARG_IN_UPDATEMODES* args) {
+    const auto index = handleIndex.at(monitor);
+    updateCalls.push_back(index);
+    update1Calls.push_back(index);
+    Modes payload;
+    for (UINT i=0;i<args->TargetModeCount;++i) payload.push_back(args->pTargetModes[i].payload);
+    submittedModes[index] = payload;
+    return updateStatus.count(index) ? updateStatus.at(index) : STATUS_SUCCESS;
+}
 static LONG IddCxMonitorUpdateModes2(IDDCX_MONITOR monitor, const IDARG_IN_UPDATEMODES2* args) {
     const auto index = handleIndex.at(monitor);
     updateCalls.push_back(index);
@@ -102,6 +120,9 @@ static LONG IddCxMonitorUpdateModes2(IDDCX_MONITOR monitor, const IDARG_IN_UPDAT
     for (UINT i=0;i<args->TargetModeCount;++i) payload.push_back(args->pTargetModes[i].payload);
     submittedModes[index] = payload;
     return updateStatus.count(index) ? updateStatus.at(index) : STATUS_SUCCESS;
+}
+static void CreateTargetMode(IDDCX_TARGET_MODE& result, UINT w, UINT h, UINT num, UINT den) {
+    result.payload = Mode{w,h,num,den};
 }
 static void CreateTargetMode2(IDDCX_TARGET_MODE2& result, UINT w, UINT h, UINT num, UINT den) {
     result.payload = Mode{w,h,num,den};
@@ -157,9 +178,9 @@ static const Mode A{1280,720,60,1}, B{1920,1080,60,1}, C{2560,1440,60,1}, D{1600
 static const Modes ABCModes{A,B,C}, AB{A,B};
 static void Require(bool ok,const char* message) { if(!ok) throw runtime_error(message); }
 static void Reset() {
-    monitorModes=ABCModes;apiAvailable=true;updateStatus.clear();submittedModes.clear();handleIndex.clear();
+    monitorModes=ABCModes;apiAvailable=true;api1Available=true;updateStatus.clear();submittedModes.clear();handleIndex.clear();
     failCreate.clear();failDestroy.clear();failArrival.clear();throwOnCreate.clear();
-    updateCalls.clear();createCalls.clear();s_ClientGuidEdidMap.clear();s_MonitorHdrSettingsMap.clear();
+    updateCalls.clear();update1Calls.clear();createCalls.clear();s_ClientGuidEdidMap.clear();s_MonitorHdrSettingsMap.clear();
 }
 static void Command(IndirectDeviceContext& context,const Modes& modes) {
     wstring param;
@@ -194,9 +215,19 @@ int main() {
     test("unavailable_or_failed_update_rebuilds",[]{
         for(bool unavailable:{false,true}) {
             Reset();IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);
-            apiAvailable=!unavailable;updateStatus[0]=STATUS_UNSUCCESSFUL;Command(ctx,AB);
+            apiAvailable=!unavailable;api1Available=!unavailable;updateStatus[0]=STATUS_UNSUCCESSFUL;Command(ctx,AB);
             Require(ctx.m_Monitors.at(0)!=before && createCalls.size()==1,"fallback failed");
         }
+    });
+    test("win10_iddcx15_v1_update_modes_fallback",[]{
+        IndirectDeviceContext ctx;ctx.Seed(0,ABCModes);auto before=ctx.m_Monitors.at(0);
+        apiAvailable=false;api1Available=true;
+        Command(ctx,AB);
+        Require(ctx.m_Monitors.at(0)==before && createCalls.empty() && update1Calls.size()==1,"v1 fallback recreated monitor or did not call IddCxMonitorUpdateModes");
+        Require(submittedModes.at(0)==AB,"v1 fallback submitted wrong modes");
+        update1Calls.clear();
+        int refreshed = ctx.RefreshMonitorModes(false);
+        Require(refreshed==1 && update1Calls.size()==1,"RefreshMonitorModes(false) did not use v1 fallback");
     });
     test("same_command_retries_failed_recreation",[]{
         for(int fault=0;fault<4;++fault) {

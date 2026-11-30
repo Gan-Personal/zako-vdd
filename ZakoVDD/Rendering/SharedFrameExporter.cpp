@@ -186,6 +186,63 @@ bool SharedFrameExporter::IsHdrSurfaceColorSpace(DXGI_COLOR_SPACE_TYPE colorSpac
 	}
 }
 
+UINT64 SharedFrameExporter::SanitizePresentQpc(UINT64 presentDisplayQpc, UINT64 publishQpc, UINT64 qpcFrequency)
+{
+	if (presentDisplayQpc == 0)
+	{
+		return publishQpc;
+	}
+
+	if (qpcFrequency > 0)
+	{
+		// On Win10 (IddCx 1.5) v1 ReleaseAndAcquireBuffer or idle desktops,
+		// PresentDisplayQPCTime can lag well behind the current QPC. Clamp
+		// outliers (>1s away from publishQpc) to publishQpc so consumers do
+		// not misclassify a live producer as stale.
+		const UINT64 maxSkew = qpcFrequency;
+		if ((presentDisplayQpc < publishQpc && (publishQpc - presentDisplayQpc) > maxSkew) ||
+		    (presentDisplayQpc > publishQpc && (presentDisplayQpc - publishQpc) > maxSkew))
+		{
+			return publishQpc;
+		}
+	}
+
+	return presentDisplayQpc;
+}
+
+void SharedFrameExporter::RefreshMetadataHeartbeatLocked(bool signalEvent)
+{
+	if (!m_MetaView || !IsReadyForExpectedMode() || m_MetaView->FrameCounter == 0)
+	{
+		return;
+	}
+
+	LARGE_INTEGER qpc{};
+	if (!QueryPerformanceCounter(&qpc))
+	{
+		return;
+	}
+
+	const UINT64 nowQpc = static_cast<UINT64>(qpc.QuadPart);
+	{
+		MetadataWriteScope metadataWrite(*this);
+		m_MetaView->LastPublishQpc = nowQpc;
+		m_MetaView->LastPresentQpc = SanitizePresentQpc(
+			m_MetaView->LastPresentQpc, nowQpc, m_MetaView->ProducerQpcFrequency);
+	}
+
+	if (signalEvent && m_FrameReadyEvent)
+	{
+		SetEvent(m_FrameReadyEvent);
+	}
+}
+
+void SharedFrameExporter::RefreshMetadataHeartbeat(bool signalEvent)
+{
+	std::lock_guard<std::mutex> lock(m_ExportMutex);
+	RefreshMetadataHeartbeatLocked(signalEvent);
+}
+
 SharedFrameExporter::~SharedFrameExporter()
 {
 	Teardown();
@@ -439,9 +496,11 @@ void SharedFrameExporter::PushFrame(IDXGIResource* acquired,
 			// mode commit reused the existing channel.
 			m_MetaView->IsHdr = isHdr ? 1u : 0u;
 		}
+		const UINT64 publishQpc = static_cast<UINT64>(qpc.QuadPart);
 		m_MetaView->FrameCounter++;
-		m_MetaView->LastPresentQpc = presentDisplayQpc ? presentDisplayQpc : static_cast<UINT64>(qpc.QuadPart);
-		m_MetaView->LastPublishQpc = static_cast<UINT64>(qpc.QuadPart);
+		m_MetaView->LastPresentQpc = SanitizePresentQpc(
+			presentDisplayQpc, publishQpc, m_MetaView->ProducerQpcFrequency);
+		m_MetaView->LastPublishQpc = publishQpc;
 		m_MetaView->LastPresentationFrameNumber = presentationFrameNumber;
 		m_MetaView->LastDirtyRectCount = dirtyRectCount;
 		m_MetaView->SlotCount = SharedFrameSlotCount;
@@ -687,6 +746,12 @@ NTSTATUS SharedFrameExporter::OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQU
 	if (!NT_SUCCESS(status))
 	{
 		CloseFrameChannelResponseHandles(targetProcess, response);
+	}
+	else
+	{
+		// Keep metadata timestamps fresh and wake newly attached consumers
+		// even when the virtual desktop is completely static.
+		RefreshMetadataHeartbeatLocked(true);
 	}
 	return status;
 }

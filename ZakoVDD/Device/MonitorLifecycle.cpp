@@ -19,6 +19,7 @@
 using namespace std;
 using namespace Microsoft::IndirectDisp;
 
+void CreateTargetMode(IDDCX_TARGET_MODE &Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
 void CreateTargetMode2(IDDCX_TARGET_MODE2 &Mode, UINT Width, UINT Height, UINT VSyncNum, UINT VSyncDen);
 
 void IndirectDeviceContext::CreateMonitor(unsigned int index, const GUID *pClientGuid, float maxNits, float minNits, float maxFALL, float widthCm, float heightCm)
@@ -444,7 +445,9 @@ bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int inde
 {
 	std::lock_guard<std::recursive_mutex> lock(m_monitorsMutex);
 
-	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
+	const bool useUpdateModes2 = IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2);
+	const bool useUpdateModes1 = !useUpdateModes2 && IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes);
+	if (!useUpdateModes2 && !useUpdateModes1)
 	{
 		return false;
 	}
@@ -474,22 +477,46 @@ bool IndirectDeviceContext::UpdateTargetModesWithinDescription(unsigned int inde
 		}
 	}
 
-	vector<IDDCX_TARGET_MODE2> targetModes(modes.size());
-	for (size_t i = 0; i < modes.size(); ++i)
+	NTSTATUS status = STATUS_NOT_SUPPORTED;
+	if (useUpdateModes2)
 	{
-		CreateTargetMode2(targetModes[i],
-			static_cast<UINT>(get<0>(modes[i])),
-			static_cast<UINT>(get<1>(modes[i])),
-			static_cast<UINT>(get<2>(modes[i])),
-			static_cast<UINT>(get<3>(modes[i])));
+		vector<IDDCX_TARGET_MODE2> targetModes(modes.size());
+		for (size_t i = 0; i < modes.size(); ++i)
+		{
+			CreateTargetMode2(targetModes[i],
+				static_cast<UINT>(get<0>(modes[i])),
+				static_cast<UINT>(get<1>(modes[i])),
+				static_cast<UINT>(get<2>(modes[i])),
+				static_cast<UINT>(get<3>(modes[i])));
+		}
+
+		IDARG_IN_UPDATEMODES2 inArgs = {};
+		inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+		inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
+		inArgs.pTargetModes = targetModes.data();
+
+		status = IddCxMonitorUpdateModes2(monIt->second, &inArgs);
+	}
+	else
+	{
+		vector<IDDCX_TARGET_MODE> targetModes(modes.size());
+		for (size_t i = 0; i < modes.size(); ++i)
+		{
+			CreateTargetMode(targetModes[i],
+				static_cast<UINT>(get<0>(modes[i])),
+				static_cast<UINT>(get<1>(modes[i])),
+				static_cast<UINT>(get<2>(modes[i])),
+				static_cast<UINT>(get<3>(modes[i])));
+		}
+
+		IDARG_IN_UPDATEMODES inArgs = {};
+		inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+		inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
+		inArgs.pTargetModes = targetModes.data();
+
+		status = IddCxMonitorUpdateModes(monIt->second, &inArgs);
 	}
 
-	IDARG_IN_UPDATEMODES2 inArgs = {};
-	inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
-	inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
-	inArgs.pTargetModes = targetModes.data();
-
-	NTSTATUS status = IddCxMonitorUpdateModes2(monIt->second, &inArgs);
 	if (!NT_SUCCESS(status))
 	{
 		VDD_LOG_WARNING_STREAM("RefreshMonitorModes: in-place target-mode update failed for monitor index=" << index
@@ -562,20 +589,39 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, b
 		return refreshed;
 	}
 
-	if (!IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2))
+	const bool useUpdateModes2 = IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes2);
+	const bool useUpdateModes1 = !useUpdateModes2 && IDD_IS_FUNCTION_AVAILABLE(IddCxMonitorUpdateModes);
+	if (!useUpdateModes2 && !useUpdateModes1)
 	{
-		VDD_LOG_WARNING("RefreshMonitorModes: IddCxMonitorUpdateModes2 not available on this OS");
+		VDD_LOG_WARNING("RefreshMonitorModes: neither IddCxMonitorUpdateModes2 nor IddCxMonitorUpdateModes is available on this OS");
 		return -1;
 	}
 
-	vector<IDDCX_TARGET_MODE2> targetModes(localModes.size());
-	for (size_t i = 0; i < localModes.size(); ++i)
+	vector<IDDCX_TARGET_MODE2> targetModes2;
+	vector<IDDCX_TARGET_MODE> targetModes1;
+	if (useUpdateModes2)
 	{
-		CreateTargetMode2(targetModes[i],
-			static_cast<UINT>(get<0>(localModes[i])),
-			static_cast<UINT>(get<1>(localModes[i])),
-			static_cast<UINT>(get<2>(localModes[i])),
-			static_cast<UINT>(get<3>(localModes[i])));
+		targetModes2.resize(localModes.size());
+		for (size_t i = 0; i < localModes.size(); ++i)
+		{
+			CreateTargetMode2(targetModes2[i],
+				static_cast<UINT>(get<0>(localModes[i])),
+				static_cast<UINT>(get<1>(localModes[i])),
+				static_cast<UINT>(get<2>(localModes[i])),
+				static_cast<UINT>(get<3>(localModes[i])));
+		}
+	}
+	else
+	{
+		targetModes1.resize(localModes.size());
+		for (size_t i = 0; i < localModes.size(); ++i)
+		{
+			CreateTargetMode(targetModes1[i],
+				static_cast<UINT>(get<0>(localModes[i])),
+				static_cast<UINT>(get<1>(localModes[i])),
+				static_cast<UINT>(get<2>(localModes[i])),
+				static_cast<UINT>(get<3>(localModes[i])));
+		}
 	}
 
 	for (const auto &pair : m_Monitors)
@@ -585,27 +631,39 @@ int IndirectDeviceContext::RefreshMonitorModes(bool refreshMonitorDescription, b
 			continue;
 		}
 
-		IDARG_IN_UPDATEMODES2 inArgs = {};
-		inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
-		inArgs.TargetModeCount = static_cast<UINT>(targetModes.size());
-		inArgs.pTargetModes = targetModes.data();
+		NTSTATUS status = STATUS_NOT_SUPPORTED;
+		if (useUpdateModes2)
+		{
+			IDARG_IN_UPDATEMODES2 inArgs = {};
+			inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+			inArgs.TargetModeCount = static_cast<UINT>(targetModes2.size());
+			inArgs.pTargetModes = targetModes2.data();
+			status = IddCxMonitorUpdateModes2(pair.second, &inArgs);
+		}
+		else
+		{
+			IDARG_IN_UPDATEMODES inArgs = {};
+			inArgs.Reason = IDDCX_UPDATE_REASON_OTHER;
+			inArgs.TargetModeCount = static_cast<UINT>(targetModes1.size());
+			inArgs.pTargetModes = targetModes1.data();
+			status = IddCxMonitorUpdateModes(pair.second, &inArgs);
+		}
 
-		NTSTATUS status = IddCxMonitorUpdateModes2(pair.second, &inArgs);
 		if (NT_SUCCESS(status))
 		{
 			++refreshed;
 			VDD_LOG_DEBUG_STREAM("RefreshMonitorModes: monitor index=" << pair.first
-			                     << " status=0x" << hex << status << " modeCount=" << dec << targetModes.size());
+			                     << " status=0x" << hex << status << " modeCount=" << dec << localModes.size());
 		}
 		else
 		{
 			m_PendingMonitorModeRecreation.insert(pair.first);
 			VDD_LOG_WARNING_STREAM("RefreshMonitorModes: monitor index=" << pair.first
-			                       << " status=0x" << hex << status << " modeCount=" << dec << targetModes.size());
+			                       << " status=0x" << hex << status << " modeCount=" << dec << localModes.size());
 		}
 	}
 
 	VDD_LOG_INFO_STREAM("RefreshMonitorModes: updated target modes for " << refreshed << "/"
-	                    << m_Monitors.size() << " monitor(s) with " << targetModes.size() << " modes");
+	                    << m_Monitors.size() << " monitor(s) with " << localModes.size() << " modes");
 	return refreshed;
 }

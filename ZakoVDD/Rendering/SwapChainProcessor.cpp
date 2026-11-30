@@ -236,14 +236,16 @@ void SwapChainProcessor::Run()
 	/*
 	AvRevertMmThreadCharacteristics(AvTaskHandle);
 	*/
-	// error handling when reversing multimedia thread characteristics
-	if (AvRevertMmThreadCharacteristics(AvTaskHandle))
+	if (AvTaskHandle)
 	{
-		VDD_LOG_DEBUG("Multimedia thread characteristics reverted successfully.");
-	}
-	else
-	{
-		VDD_LOG_ERROR_STREAM("Failed to revert multimedia thread characteristics. GetLastError: " << GetLastError());
+		if (AvRevertMmThreadCharacteristics(AvTaskHandle))
+		{
+			VDD_LOG_DEBUG("Multimedia thread characteristics reverted successfully.");
+		}
+		else
+		{
+			VDD_LOG_ERROR_STREAM("Failed to revert multimedia thread characteristics. GetLastError: " << GetLastError());
+		}
 	}
 }
 
@@ -330,13 +332,14 @@ void SwapChainProcessor::RunCore()
 		// AcquireBuffer immediately returns STATUS_PENDING if no buffer is yet available
 		if (hr == E_PENDING)
 		{
-			// We must wait for a new buffer
+			// We must wait for a new buffer. Use a periodic timeout instead of
+			// INFINITE so static desktops still refresh metadata liveness QPCs.
+			constexpr DWORD kIdleHeartbeatIntervalMs = 500;
 			HANDLE WaitHandles[] =
 			    {
 			        m_hAvailableBufferEvent,
 			        m_hTerminateEvent.Get()};
-			// Let the kernel wake us on the event.
-			DWORD WaitResult = WaitForMultipleObjects(ARRAYSIZE(WaitHandles), WaitHandles, FALSE, INFINITE);
+			DWORD WaitResult = WaitForMultipleObjects(ARRAYSIZE(WaitHandles), WaitHandles, FALSE, kIdleHeartbeatIntervalMs);
 
 			if (WaitResult == WAIT_OBJECT_0)
 			{
@@ -347,6 +350,14 @@ void SwapChainProcessor::RunCore()
 			{
 				// We need to terminate
 				break;
+			}
+			else if (WaitResult == WAIT_TIMEOUT)
+			{
+				if (m_Exporter)
+				{
+					m_Exporter->RefreshMetadataHeartbeat(false);
+				}
+				continue;
 			}
 			else
 			{
