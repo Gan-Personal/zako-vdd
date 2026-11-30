@@ -255,6 +255,14 @@ _Use_decl_annotations_
 	// Save global reference after successful device creation
 	g_GlobalDevice = Device;
 
+	Status = InitializeCommandWorkItem(Device);
+	if (!NT_SUCCESS(Status))
+	{
+		VDD_LOG_ERROR_STREAM("InitializeCommandWorkItem failed with status: 0x" << std::hex << Status);
+		g_GlobalDevice = nullptr;
+		return Status;
+	}
+
 	return Status;
 }
 

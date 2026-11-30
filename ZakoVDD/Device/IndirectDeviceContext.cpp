@@ -2,6 +2,7 @@
 #include "..\Adapter\GpuAdapterSelection.h"
 #include "..\Adapter\GpuStatus.h"
 #include "..\Config\DriverSettings.h"
+#include "..\Control\ControlTransport.h"
 #include "..\Core\DriverState.h"
 #include "..\Edid\Edid.h"
 #include "..\Logging\Logger.h"
@@ -77,6 +78,13 @@ IndirectDeviceContext::~IndirectDeviceContext()
 
 void IndirectDeviceContext::InitAdapter()
 {
+	if (m_Adapter != nullptr)
+	{
+		VDD_LOG_INFO("Adapter already registered; skipping duplicate IddCxAdapterInitAsync.");
+		return;
+	}
+	m_AdapterReady.store(false, std::memory_order_release);
+
 	loadSettings();
 	if (gpuname.empty() || SameGpuName(gpuname, L"default"))
 	{
@@ -214,5 +222,8 @@ void IndirectDeviceContext::InitAdapter()
 void IndirectDeviceContext::FinishInit()
 {
 	Options.Adapter.apply(m_Adapter);
+	m_AdapterReady.store(true, std::memory_order_release);
 	VDD_LOG_INFO("Applied Adapter configs.");
+	VDD_LOG_INFO("Adapter is ready for monitor commands.");
+	ScheduleQueuedCommandWorkItem();
 }

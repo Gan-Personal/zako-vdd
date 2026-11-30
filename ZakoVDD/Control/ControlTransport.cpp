@@ -5,11 +5,15 @@
 #include "..\Logging\Logger.h"
 #include "..\Util\StringConversion.h"
 
+#include <deque>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vdd_control_ioctl.h>
 
 using namespace std;
+
+extern WDFDEVICE g_GlobalDevice;
 
 struct TargetProcessOpenContext
 {
@@ -18,28 +22,120 @@ struct TargetProcessOpenContext
 	DWORD error = 0;
 };
 
-struct VddCommandWorkItemContext
+struct QueuedVddCommand
 {
-	WDFREQUEST Request;
-	wchar_t Buffer[2048];
+	std::wstring buffer;
 };
 
-WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(VddCommandWorkItemContext, GetVddCommandWorkItemContext)
+static WDFWORKITEM g_CommandWorkItem = nullptr;
+static std::mutex g_CommandQueueMutex;
+static std::deque<QueuedVddCommand> g_CommandQueue;
+static bool g_CommandWorkScheduled = false;
+
+static bool CommandRequiresReadyAdapter(const std::wstring &buffer)
+{
+	static constexpr const wchar_t *commands[] = {
+		L"CREATEMONITOR",
+		L"DESTROYMONITOR",
+		L"REFRESHMODES",
+		L"SETMODES"
+	};
+
+	for (const auto *command : commands)
+	{
+		const size_t length = wcslen(command);
+		if (buffer.size() >= length && wcsncmp(buffer.c_str(), command, length) == 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool AdapterReadyForQueuedCommand(const std::wstring &buffer)
+{
+	if (!CommandRequiresReadyAdapter(buffer))
+	{
+		return true;
+	}
+
+	WDFDEVICE device = g_GlobalDevice;
+	if (device == nullptr)
+	{
+		return false;
+	}
+
+	auto *wrapper = WdfObjectGet_IndirectDeviceContextWrapper(device);
+	return wrapper && wrapper->pContext && wrapper->pContext->IsAdapterReady();
+}
+
+void ScheduleQueuedCommandWorkItem()
+{
+	bool enqueueWorker = false;
+	{
+		lock_guard<mutex> queueLock(g_CommandQueueMutex);
+		if (g_CommandWorkItem == nullptr || g_CommandWorkScheduled || g_CommandQueue.empty())
+		{
+			return;
+		}
+
+		if (!AdapterReadyForQueuedCommand(g_CommandQueue.front().buffer))
+		{
+			return;
+		}
+
+		g_CommandWorkScheduled = true;
+		enqueueWorker = true;
+	}
+
+	if (enqueueWorker)
+	{
+		WdfWorkItemEnqueue(g_CommandWorkItem);
+	}
+}
 
 static VOID VddCommandWorkItemCallback(_In_ WDFWORKITEM WorkItem)
 {
-	auto* ctx = GetVddCommandWorkItemContext(WorkItem);
-	WDFREQUEST request = ctx ? ctx->Request : nullptr;
+	UNREFERENCED_PARAMETER(WorkItem);
 
-	if (ctx)
+	// WdfWorkItemEnqueue is intentionally called only after the IOCTL request
+	// has been completed. A small deferral guarantees that the originating
+	// EvtIddCxDeviceIoControl frame has unwound before any monitor DDI is used.
+	Sleep(10);
+
+	for (;;)
 	{
+		QueuedVddCommand command;
+		{
+			lock_guard<mutex> queueLock(g_CommandQueueMutex);
+			if (g_CommandQueue.empty())
+			{
+				g_CommandWorkScheduled = false;
+				return;
+			}
+			if (!AdapterReadyForQueuedCommand(g_CommandQueue.front().buffer))
+			{
+				g_CommandWorkScheduled = false;
+				VDD_LOG_INFO("Pausing queued VDD commands until adapter initialization finishes.");
+				return;
+			}
+
+			command = std::move(g_CommandQueue.front());
+			g_CommandQueue.pop_front();
+		}
+
 		try
 		{
-			wstring bufferwstr(ctx->Buffer);
-			string bufferstr = WStringToString(bufferwstr);
-			VDD_LOG_VERBOSE(("[IOCTL worker] " + bufferstr).c_str());
+			wchar_t mutableBuffer[2048] = { 0 };
+			const size_t copyChars = (command.buffer.size() < 2047) ? command.buffer.size() : 2047;
+			if (copyChars > 0)
+			{
+				RtlCopyMemory(mutableBuffer, command.buffer.data(), copyChars * sizeof(wchar_t));
+			}
+			mutableBuffer[copyChars] = L'\0';
 
-			DispatchVddCommandBuffer(ctx->Buffer);
+			VDD_LOG_VERBOSE(("[IOCTL worker] " + WStringToString(command.buffer)).c_str());
+			DispatchVddCommandBuffer(mutableBuffer);
 		}
 		catch (const std::exception &e)
 		{
@@ -50,13 +146,29 @@ static VOID VddCommandWorkItemCallback(_In_ WDFWORKITEM WorkItem)
 			VDD_LOG_ERROR("Unknown exception during asynchronous IOCTL command dispatch");
 		}
 	}
+}
 
-	if (request)
+NTSTATUS InitializeCommandWorkItem(_In_ WDFDEVICE Device)
+{
+	WDF_WORKITEM_CONFIG commandWorkItemConfig;
+	WDF_WORKITEM_CONFIG_INIT(&commandWorkItemConfig, VddCommandWorkItemCallback);
+	commandWorkItemConfig.AutomaticSerialization = FALSE;
+
+	WDF_OBJECT_ATTRIBUTES commandWorkItemAttributes;
+	WDF_OBJECT_ATTRIBUTES_INIT(&commandWorkItemAttributes);
+	commandWorkItemAttributes.ParentObject = Device;
+	// Work-item callbacks already run at PASSIVE_LEVEL. UMDF rejects an
+	// explicit ExecutionLevel on a WDFWORKITEM with
+	// STATUS_WDF_EXECUTION_LEVEL_INVALID (0xC0200211) on Windows 10.
+
 	{
-		WdfRequestCompleteWithInformation(request, STATUS_SUCCESS, 0);
+		lock_guard<mutex> queueLock(g_CommandQueueMutex);
+		g_CommandQueue.clear();
+		g_CommandWorkScheduled = false;
 	}
 
-	WdfObjectDelete(WorkItem);
+	g_CommandWorkItem = nullptr;
+	return WdfWorkItemCreate(&commandWorkItemConfig, &commandWorkItemAttributes, &g_CommandWorkItem);
 }
 
 static void OpenTargetProcessAsRequestor(WDFREQUEST Request, PVOID Context)
@@ -257,44 +369,30 @@ VOID VirtualDisplayDriverIoDeviceControl(
 			return;
 		}
 
-		// Copy into a writable, NUL-terminated local buffer. METHOD_BUFFERED
-		// already gives us a kernel-owned copy but the dispatch helpers
-		// expect a wchar_t array they can scribble on (e.g. swscanf_s).
-		wchar_t buffer[2048] = { 0 };
+		// Copy into a persistent FIFO queue, complete the IddCx-owned IOCTL
+		// request FIRST, and only then schedule the passive worker. On Win10
+		// (IddCx 1.5.1), keeping this IOCTL pending while calling
+		// IddCxMonitorCreate returns STATUS_OPERATION_IN_PROGRESS (0xC0000476)
+		// even from another thread.
 		size_t copyLen = inBufferLen;
-		if (copyLen > sizeof(buffer) - sizeof(wchar_t))
+		if (copyLen > (2048 - 1) * sizeof(wchar_t))
 		{
-			copyLen = sizeof(buffer) - sizeof(wchar_t);
+			copyLen = (2048 - 1) * sizeof(wchar_t);
 		}
-		RtlCopyMemory(buffer, pInBuffer, copyLen);
-		buffer[copyLen / sizeof(wchar_t)] = L'\0';
-
-		// Dispatch asynchronously via a WDF work item outside the
-		// EvtIddCxDeviceIoControl callback stack. On Windows 10 (IddCx 1.5.1),
-		// calling IddCxMonitorCreate / IddCxMonitorDeparture synchronously
-		// inside EvtIddCxDeviceIoControl fails with STATUS_OPERATION_IN_PROGRESS
-		// (0xC0000476).
-		WDF_OBJECT_ATTRIBUTES workItemAttrs;
-		WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&workItemAttrs, VddCommandWorkItemContext);
-		workItemAttrs.ParentObject = Device;
-
-		WDF_WORKITEM_CONFIG workItemConfig;
-		WDF_WORKITEM_CONFIG_INIT(&workItemConfig, VddCommandWorkItemCallback);
-
-		WDFWORKITEM workItem = nullptr;
-		status = WdfWorkItemCreate(&workItemConfig, &workItemAttrs, &workItem);
-		if (!NT_SUCCESS(status))
+		const auto *input = static_cast<const wchar_t *>(pInBuffer);
+		std::wstring command(input, copyLen / sizeof(wchar_t));
+		while (!command.empty() && command.back() == L'\0')
 		{
-			VDD_LOG_ERROR_STREAM("[IOCTL] WdfWorkItemCreate failed: 0x" << std::hex << status);
-			WdfRequestComplete(Request, status);
-			return;
+			command.pop_back();
 		}
 
-		auto* workItemCtx = GetVddCommandWorkItemContext(workItem);
-		workItemCtx->Request = Request;
-		RtlCopyMemory(workItemCtx->Buffer, buffer, sizeof(workItemCtx->Buffer));
+		{
+			lock_guard<mutex> queueLock(g_CommandQueueMutex);
+			g_CommandQueue.push_back({std::move(command)});
+		}
 
-		WdfWorkItemEnqueue(workItem);
+		WdfRequestCompleteWithInformation(Request, STATUS_SUCCESS, 0);
+		ScheduleQueuedCommandWorkItem();
 		return;
 	}
 

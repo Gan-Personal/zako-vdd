@@ -3,6 +3,7 @@
 #include "..\Driver.h"
 #include "..\Rendering\SwapChainProcessor.h"
 
+#include <atomic>
 #include <cstddef>
 #include <map>
 #include <memory>
@@ -29,6 +30,7 @@ namespace Microsoft
 
 			void InitAdapter();
 			void FinishInit();
+			bool IsAdapterReady() const noexcept { return m_AdapterReady.load(std::memory_order_acquire); }
 
 			void CreateMonitor(unsigned int index, const GUID *pClientGuid = nullptr, float maxNits = 1000.0f, float minNits = 0.0001f, float maxFALL = 0.0f, float widthCm = 0.0f, float heightCm = 0.0f);
 			bool DestroyMonitor(unsigned int index);
@@ -68,6 +70,10 @@ namespace Microsoft
 
 			WDFDEVICE m_WdfDevice;
 			IDDCX_ADAPTER m_Adapter;
+			// IddCx adapters are initialized in two stages. The adapter handle
+			// returned by IddCxAdapterInitAsync must not host monitors until
+			// EvtIddCxAdapterInitFinished reports success.
+			std::atomic_bool m_AdapterReady{false};
 			mutable std::recursive_mutex m_monitorsMutex;
 			std::map<unsigned int, IDDCX_MONITOR> m_Monitors;
 			std::map<unsigned int, GUID> m_MonitorGuids;
