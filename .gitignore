@@ -244,6 +244,9 @@ ModelManifest.xml
 
 # Local tooling/debug artifacts
 .analysis/
+.pi/
+dist/
+tmp/
 nul
 tools/nul
 tools/dist/
