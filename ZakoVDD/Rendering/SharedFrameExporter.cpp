@@ -245,7 +245,13 @@ void SharedFrameExporter::RefreshMetadataHeartbeat(bool signalEvent)
 
 SharedFrameExporter::~SharedFrameExporter()
 {
-	Teardown();
+	CloseChannel();
+}
+
+void SharedFrameExporter::CloseChannel()
+{
+	std::lock_guard<std::mutex> lock(m_ExportMutex);
+	TeardownLocked();
 }
 
 void SharedFrameExporter::BeginMetadataWrite()
@@ -1028,8 +1034,25 @@ void SharedFrameExporter::TeardownTexture()
 	m_CachedIsHdr = false;
 }
 
-void SharedFrameExporter::Teardown()
+void SharedFrameExporter::TeardownLocked()
 {
+	if (m_MetaView)
+	{
+		// Explicitly invalidate the shared metadata and advance the channel
+		// generation before unmapping so any consumer still holding duplicated
+		// handles immediately detects channel teardown instead of stalling on
+		// the last published frame.
+		BumpChannelGeneration();
+		{
+			MetadataWriteScope metadataWrite(*this);
+			ClearMetadataPayload(m_MetaView);
+		}
+	}
+	if (m_FrameReadyEvent)
+	{
+		SetEvent(m_FrameReadyEvent);
+	}
+
 	TeardownTexture();
 	if (m_MetaView)
 	{

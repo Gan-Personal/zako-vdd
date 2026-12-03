@@ -43,3 +43,8 @@
 - 清理 `dist/` 下所有临时 ETW 追踪与诊断日志（仅保留本地已验证的 `dist/ZakoVDD_15_1/` 驱动包）及 `tmp/` 目录，并在 `.gitignore` 中忽略 `.pi/`、`dist/`、`tmp/`。
 - 新增 `scripts/reinstall_zakovdd_win10.ps1` 与 `scripts/reinstall_zakovdd_win10.bat`，支持未来 Sunshine 更新覆盖驱动后一键卸载冲突 OEM 包、重装 `15.1.x` 驱动并同步 `C:\Program Files\Sunshine\tools\vdd\`。
 - 更新 `USERGUIDE.md` 补充未来更新 Sunshine 后的两种恢复流程。
+
+## [2026-12-03] update | 修复 Sealed Frame Channel 销毁时未作废旧元数据与未唤醒消费者导致的画面静默卡死隐患
+- 在 `ZakoVDD/Rendering/SharedFrameExporter.h` / `.cpp` 新增持锁幂等方法 `CloseChannel()`（替代原无锁 `Teardown()`）：在释放纹理和 `UnmapViewOfFile` 之前，先递增 `m_ChannelGeneration`、在 `MetadataWriteScope` 内 `ClearMetadataPayload(m_MetaView)` 清零 `Magic` 等字段，并调用 `SetEvent(m_FrameReadyEvent)` 主动唤醒仍持有无名复制句柄的消费者，避免 SwapChain 重建后 Sunshine 静默停在旧通道最后一帧。
+- 在 `ZakoVDD/Rendering/SwapChainProcessor.cpp` 的 `SwapChainProcessor::Run()` 中，`RunCore()` 退出后立即调用 `m_Exporter->CloseChannel()`，确保交换链异常退出（如 `DXGI_ERROR_ACCESS_LOST`）时消费者第一时间感知并重连新通道。
+- 本地单元测试 `mode_refresh_test`（10/10）与 `edid_test` 全部通过。

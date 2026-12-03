@@ -200,6 +200,11 @@ void SwapChainProcessor::Run()
 
 	RunCore();
 
+	if (m_Exporter)
+	{
+		m_Exporter->CloseChannel();
+	}
+
 	VDD_LOG_DEBUG("Core processing function RunCore() completed.");
 
 	// Always delete the swap-chain object when swap-chain processing loop terminates in order to kick the system to

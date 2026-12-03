@@ -31,6 +31,7 @@ public:
 	void PublishModeMetadata(UINT width, UINT height, bool hasExpectedHdrState, bool expectedIsHdr);
 	void ClearExpectedMode();
 	void RefreshMetadataHeartbeat(bool signalEvent = false);
+	void CloseChannel();
 	NTSTATUS OpenFrameChannel(const VDD_FRAME_CHANNEL_OPEN_REQUEST& request,
 	                          HANDLE targetProcess,
 	                          VDD_FRAME_CHANNEL_OPEN_RESPONSE& response);
@@ -47,7 +48,7 @@ private:
 	void BumpChannelGeneration();
 	UINT32 ComposeMetadataSequence(bool writing) const;
 	void TeardownTexture();
-	void Teardown();
+	void TeardownLocked();
 
 	class MetadataWriteScope
 	{
